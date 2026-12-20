@@ -1,0 +1,290 @@
+diff --git a/crates/erika/src/audio.rs b/crates/erika/src/audio.rs
+index 2741bc7..e776bc2 100644
+--- a/crates/erika/src/audio.rs
++++ b/crates/erika/src/audio.rs
+@@ -618,20 +618,23 @@ impl AudioRingBuffer {
+ 
+         let requested_frames = output.len() / channels;
+         let requested_samples = requested_frames * channels;
+-        let mut read_samples = 0usize;
+-        for sample in output.iter_mut().take(requested_samples) {
+-            if let Some(value) = self.samples.pop_front() {
+-                *sample = value;
+-                read_samples += 1;
+-            } else {
+-                *sample = 0.0;
++        let available_samples = self.samples.len().min(requested_samples);
++        let read_frames = available_samples / channels;
++        let read_samples = read_frames * channels;
++        if read_samples > 0 {
++            let (first, second) = self.samples.as_slices();
++            let first_take = first.len().min(read_samples);
++            output[..first_take].copy_from_slice(&first[..first_take]);
++            let remaining = read_samples - first_take;
++            if remaining > 0 {
++                output[first_take..read_samples].copy_from_slice(&second[..remaining]);
+             }
++            self.samples.drain(..read_samples);
+         }
+-        for sample in output.iter_mut().skip(requested_samples) {
+-            *sample = 0.0;
++        if read_samples < output.len() {
++            output[read_samples..].fill(0.0);
+         }
+ 
+-        let read_frames = read_samples / channels;
+         let underflow_frames = requested_frames.saturating_sub(read_frames);
+         self.advance_timeline(read_frames, format.sample_rate);
+         self.stats.read_frames += read_frames as u64;
+diff --git a/crates/erika/src/linux.rs b/crates/erika/src/linux.rs
+index fb9b65c..82df931 100644
+--- a/crates/erika/src/linux.rs
++++ b/crates/erika/src/linux.rs
+@@ -26,6 +26,13 @@ unsafe extern "C" {
+     fn erika_pulse_control(output: *mut c_void, running: c_int, flush: c_int) -> c_int;
+     fn erika_pulse_latency(output: *mut c_void) -> u64;
+     fn erika_pulse_status(output: *mut c_void) -> c_int;
++    fn erika_pulse_underflows(output: *mut c_void) -> u64;
++    fn erika_pulse_buffer_attr(
++        output: *mut c_void,
++        tlength_us: *mut u32,
++        prebuf_us: *mut u32,
++        minreq_us: *mut u32,
++    );
+     fn pa_strerror(error: c_int) -> *const c_char;
+ }
+ 
+@@ -46,6 +53,7 @@ pub struct PulseAudioOutput {
+     stream: Option<NonNull<c_void>>,
+     stream_running: bool,
+     keep_remote_sink_running: bool,
++    last_logged_underflows: u64,
+     callback: Box<CallbackState>,
+     state: AudioOutputState,
+ }
+@@ -60,6 +68,7 @@ impl PulseAudioOutput {
+             // paused. Native PulseAudio/PipeWire still uses normal corking.
+             keep_remote_sink_running: std::env::var("PULSE_SERVER")
+                 .is_ok_and(|server| server.contains("/mnt/wslg/")),
++            last_logged_underflows: 0,
+             callback: Box::new(CallbackState {
+                 buffer: Mutex::new(CallbackBuffer {
+                     ring: AudioRingBuffer::new(config),
+@@ -129,8 +138,28 @@ impl AudioOutputBackend for PulseAudioOutput {
+             )
+         };
+         self.stream = NonNull::new(stream);
+-        if self.stream.is_none() {
++        self.last_logged_underflows = 0;
++        let Some(stream) = self.stream else {
+             return Err(pulse_error(error));
++        };
++        if crate::trace::enabled() {
++            let (mut tlength_us, mut prebuf_us, mut minreq_us) = (0u32, 0u32, 0u32);
++            unsafe {
++                erika_pulse_buffer_attr(
++                    stream.as_ptr(),
++                    &mut tlength_us,
++                    &mut prebuf_us,
++                    &mut minreq_us,
++                );
++            }
++            crate::trace::log(format!(
++                "[erika-audio-trace] stage=pulse_open rate={} channels={} tlength_ms={:.1} prebuf_ms={:.1} minreq_ms={:.1}",
++                format.sample_rate,
++                format.channels,
++                tlength_us as f64 / 1000.0,
++                prebuf_us as f64 / 1000.0,
++                minreq_us as f64 / 1000.0,
++            ));
+         }
+         Ok(())
+     }
+@@ -203,8 +232,19 @@ impl AudioOutputBackend for PulseAudioOutput {
+ 
+     fn push(&mut self, frame: PcmAudioFrame) -> Result<AudioPushResult> {
+         if let Some(stream) = self.stream {
+-            // SAFETY: status takes the mainloop lock before inspecting the stream.
++            // SAFETY: status reads an atomic updated by PulseAudio state callbacks.
+             pulse_result(unsafe { erika_pulse_status(stream.as_ptr()) })?;
++            if crate::trace::enabled() {
++                let underflows = unsafe { erika_pulse_underflows(stream.as_ptr()) };
++                if underflows > self.last_logged_underflows {
++                    let delta = underflows - self.last_logged_underflows;
++                    self.last_logged_underflows = underflows;
++                    crate::trace::log(format!(
++                        "[erika-audio-trace] stage=pulse_underflow total={} delta={}",
++                        underflows, delta
++                    ));
++                }
++            }
+         }
+         self.callback
+             .buffer
+diff --git a/crates/erika/src/linux_pulse.c b/crates/erika/src/linux_pulse.c
+index 787b2cb..628072f 100644
+--- a/crates/erika/src/linux_pulse.c
++++ b/crates/erika/src/linux_pulse.c
+@@ -1,4 +1,5 @@
+ #include <pulse/pulseaudio.h>
++#include <stdatomic.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ 
+@@ -10,30 +11,67 @@ typedef struct ErikaPulse {
+     pa_stream *stream;
+     ErikaPulseFill fill;
+     void *userdata;
++    size_t frame_bytes;
++    _Atomic int status_error;
++    _Atomic uint64_t underflows;
+ } ErikaPulse;
+ 
++static void update_status_locked(ErikaPulse *output) {
++    int error = 0;
++    if (!output->context || pa_context_get_state(output->context) != PA_CONTEXT_READY) {
++        error = output->context ? pa_context_errno(output->context) : PA_ERR_BADSTATE;
++        if (error == 0)
++            error = PA_ERR_BADSTATE;
++    } else if (output->stream && pa_stream_get_state(output->stream) != PA_STREAM_READY) {
++        error = pa_context_errno(output->context);
++        if (error == 0)
++            error = PA_ERR_BADSTATE;
++    }
++    atomic_store_explicit(&output->status_error, error, memory_order_release);
++}
++
+ static void context_changed(pa_context *context, void *data) {
+     (void)context;
+-    pa_threaded_mainloop_signal(((ErikaPulse *)data)->loop, 0);
++    ErikaPulse *output = data;
++    update_status_locked(output);
++    pa_threaded_mainloop_signal(output->loop, 0);
+ }
+ 
+ static void stream_changed(pa_stream *stream, void *data) {
+     (void)stream;
+-    pa_threaded_mainloop_signal(((ErikaPulse *)data)->loop, 0);
++    ErikaPulse *output = data;
++    update_status_locked(output);
++    pa_threaded_mainloop_signal(output->loop, 0);
++}
++
++static void stream_underflow(pa_stream *stream, void *data) {
++    (void)stream;
++    ErikaPulse *output = data;
++    atomic_fetch_add_explicit(&output->underflows, 1, memory_order_relaxed);
+ }
+ 
+ static void write_audio(pa_stream *stream, size_t requested, void *data) {
+     ErikaPulse *output = data;
+-    void *buffer = NULL;
+-    size_t length = requested;
+-    if (pa_stream_begin_write(stream, &buffer, &length) < 0)
+-        return;
+-    if (length == 0) {
+-        pa_stream_cancel_write(stream);
++    size_t frame_bytes = output->frame_bytes;
++    if (frame_bytes == 0)
+         return;
++    while (requested >= frame_bytes) {
++        void *buffer = NULL;
++        size_t length = requested;
++        if (pa_stream_begin_write(stream, &buffer, &length) < 0 || !buffer)
++            return;
++        length -= length % frame_bytes;
++        if (length == 0) {
++            pa_stream_cancel_write(stream);
++            return;
++        }
++        output->fill(output->userdata, buffer, length / sizeof(float));
++        if (pa_stream_write(stream, buffer, length, NULL, 0, PA_SEEK_RELATIVE) < 0)
++            return;
++        if (length >= requested)
++            break;
++        requested -= length;
+     }
+-    output->fill(output->userdata, buffer, length / sizeof(float));
+-    pa_stream_write(stream, buffer, length, NULL, 0, PA_SEEK_RELATIVE);
+ }
+ 
+ void erika_pulse_close(ErikaPulse *output) {
+@@ -64,6 +102,9 @@ ErikaPulse *erika_pulse_open(uint32_t rate, uint8_t channels,
+         return NULL;
+     output->fill = fill;
+     output->userdata = userdata;
++    output->frame_bytes = (size_t)channels * sizeof(float);
++    atomic_init(&output->status_error, PA_ERR_BADSTATE);
++    atomic_init(&output->underflows, 0);
+     output->loop = pa_threaded_mainloop_new();
+     if (!output->loop)
+         goto fail;
+@@ -87,16 +128,21 @@ ErikaPulse *erika_pulse_open(uint32_t rate, uint8_t channels,
+         goto fail_locked;
+     pa_stream_set_state_callback(output->stream, stream_changed, output);
+     pa_stream_set_write_callback(output->stream, write_audio, output);
++    pa_stream_set_underflow_callback(output->stream, stream_underflow, output);
++    /* Keep a PipeWire/PulseAudio-friendly 100ms target buffer with 40ms prebuf
++       and avoid PA_STREAM_ADJUST_LATENCY, which otherwise shrinks the hardware
++       sink quantum (e.g. HDMI ALSA 1024 -> 512 frames) with 0 prebuf and causes
++       continuous crackling / xruns on PipeWire. */
+     pa_buffer_attr attr = {
+         .maxlength = (uint32_t)-1,
+-        .tlength = (uint32_t)pa_usec_to_bytes(40000, &spec),
+-        .prebuf = 0,
+-        .minreq = (uint32_t)pa_usec_to_bytes(10000, &spec),
++        .tlength = (uint32_t)pa_usec_to_bytes(100000, &spec),
++        .prebuf = (uint32_t)pa_usec_to_bytes(40000, &spec),
++        .minreq = (uint32_t)-1,
+         .fragsize = (uint32_t)-1,
+     };
+     if (pa_stream_connect_playback(output->stream, NULL, &attr,
+             PA_STREAM_START_CORKED | PA_STREAM_INTERPOLATE_TIMING |
+-            PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_ADJUST_LATENCY,
++            PA_STREAM_AUTO_TIMING_UPDATE,
+             NULL, NULL) < 0)
+         goto fail_locked;
+     while (pa_stream_get_state(output->stream) != PA_STREAM_READY) {
+@@ -105,6 +151,7 @@ ErikaPulse *erika_pulse_open(uint32_t rate, uint8_t channels,
+             goto fail_locked;
+         pa_threaded_mainloop_wait(output->loop);
+     }
++    update_status_locked(output);
+     pa_threaded_mainloop_unlock(output->loop);
+     *error = 0;
+     return output;
+@@ -147,14 +194,27 @@ uint64_t erika_pulse_latency(ErikaPulse *output) {
+ }
+ 
+ int erika_pulse_status(ErikaPulse *output) {
++    return atomic_load_explicit(&output->status_error, memory_order_acquire);
++}
++
++uint64_t erika_pulse_underflows(ErikaPulse *output) {
++    return atomic_load_explicit(&output->underflows, memory_order_relaxed);
++}
++
++void erika_pulse_buffer_attr(ErikaPulse *output, uint32_t *tlength_us,
++                             uint32_t *prebuf_us, uint32_t *minreq_us) {
++    *tlength_us = 0;
++    *prebuf_us = 0;
++    *minreq_us = 0;
+     pa_threaded_mainloop_lock(output->loop);
+-    int error = 0;
+-    if (pa_context_get_state(output->context) != PA_CONTEXT_READY ||
+-        pa_stream_get_state(output->stream) != PA_STREAM_READY) {
+-        error = pa_context_errno(output->context);
+-        if (error == 0)
+-            error = PA_ERR_BADSTATE;
++    if (output->stream) {
++        const pa_sample_spec *spec = pa_stream_get_sample_spec(output->stream);
++        const pa_buffer_attr *attr = pa_stream_get_buffer_attr(output->stream);
++        if (spec && attr) {
++            *tlength_us = (uint32_t)pa_bytes_to_usec(attr->tlength, spec);
++            *prebuf_us = (uint32_t)pa_bytes_to_usec(attr->prebuf, spec);
++            *minreq_us = (uint32_t)pa_bytes_to_usec(attr->minreq, spec);
++        }
+     }
+     pa_threaded_mainloop_unlock(output->loop);
+-    return error;
+ }

@@ -96,6 +96,9 @@ impl FrameBinder {
         let slot = self.texture.clone();
 
         self.widget.add_tick_callback(move |widget, _clock| {
+            if !ticking.get() {
+                return gtk::glib::ControlFlow::Break;
+            }
             let tick_started = Instant::now();
             let scale = widget.scale_factor() as f64;
             let width = (widget.width() as f64 * scale).round().max(1.0) as u32;

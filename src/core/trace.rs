@@ -40,7 +40,16 @@
 
 // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：本文件是临时诊断（`NSH_ERIKA_TRACE=1` 才跑），
 // 收尾时连同 `core/timings.rs` 和调用点（`linux/frames.rs` / `windows/native_view.rs`）一起删。
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+fn trace_log_path() -> PathBuf {
+    std::env::var_os("NSH_ERIKA_TRACE_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/nsh_erika_trace.log"))
+}
 
 /// 统一的开关判断：`NSH_ERIKA_TRACE=1`（任何非空、非 `0` 的值）。
 pub(crate) fn enabled() -> bool {
@@ -82,15 +91,31 @@ pub(crate) struct TickProbe {
 impl TickProbe {
     /// 开关打开时返回 `Some`，否则 `None`。
     pub(crate) fn from_env() -> Option<Self> {
-        enabled().then(|| Self {
-            started: Instant::now(),
-            ticks: 0,
-            paints: 0,
-            last: None,
-            max_gap: Duration::ZERO,
-            gap_buckets: [0; GAP_BUCKETS],
-            busy_sum: Duration::ZERO,
-            busy_max: Duration::ZERO,
+        enabled().then(|| {
+            let path = trace_log_path();
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)
+            {
+                let _ = writeln!(
+                    file,
+                    "[nsh-erika] trace start pid={} debug_assertions={}",
+                    std::process::id(),
+                    cfg!(debug_assertions)
+                );
+            }
+            Self {
+                started: Instant::now(),
+                ticks: 0,
+                paints: 0,
+                last: None,
+                max_gap: Duration::ZERO,
+                gap_buckets: [0; GAP_BUCKETS],
+                busy_sum: Duration::ZERO,
+                busy_max: Duration::ZERO,
+            }
         })
     }
 
@@ -128,7 +153,7 @@ impl TickProbe {
         let (export_us, gdk_us) = crate::core::timings::last();
         // stalls = 这一秒里"没踩点"的间隔数（丢 1 个刷新周期以上）
         let stalls: u32 = self.gap_buckets[1..].iter().sum();
-        eprintln!(
+        let line = format!(
             "[nsh-erika] tick ≈{:.0}/s paint ≈{:.0}/s maxgap={:.0}ms stalls={} gaps[准={} +1={} +2={} +3↑={}] export={:.1}ms gdk={:.1}ms busy={:.1}/{:.1}ms",
             per_second(self.ticks),
             per_second(self.paints),
@@ -144,6 +169,14 @@ impl TickProbe {
             self.busy_sum.as_secs_f64() * 1000.0 / (self.gap_sum() as f64).max(1.0),
             self.busy_max.as_secs_f64() * 1000.0,
         );
+        eprintln!("{line}");
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(trace_log_path())
+        {
+            let _ = writeln!(file, "{line}");
+        }
         self.started = now;
         self.ticks = 0;
         self.paints = 0;
