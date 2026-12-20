@@ -293,7 +293,7 @@ fn texture_for(image: &FrameImage) -> Option<gtk::gdk::Texture> {
     match built {
         Ok(texture) => Some(texture),
         Err(error) => {
-            log::trace!("erika.video: dmabuf 导入失败: {error}");
+            log::warn!("erika.video: dmabuf 导入失败: {error}");
             None
         }
     }

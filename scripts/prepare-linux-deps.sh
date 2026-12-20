@@ -49,20 +49,33 @@ die() {
   exit 1
 }
 
-# ── 0. 依赖坐标的唯一事实来源：Cargo.toml 里的 erika tag ─────────────────────
-tag=$(sed -n 's/.*tag = "\(v[0-9][^"]*\)".*/\1/p' "$root/Cargo.toml" | head -1)
-[ -n "$tag" ] || die "Cargo.toml 里没找到 erika 的 tag（应为 tag = \"v0.3.x\"）"
-say "erika tag: $tag"
+# ── 0. 依赖坐标的唯一事实来源：Cargo.toml 里的 erika tag 或 branch ────────────
+erika_block=$(awk '/^erika[[:space:]]*=/ { cap = 1 } cap { print; if (/}/) exit }' "$root/Cargo.toml")
+tag=$(printf '%s\n' "$erika_block" | sed -n 's/.*tag[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+branch=$(printf '%s\n' "$erika_block" | sed -n 's/.*branch[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+ref_kind=""
+ref_val=""
+if [ -n "$tag" ]; then
+  ref_kind="tag"
+  ref_val="$tag"
+elif [ -n "$branch" ]; then
+  ref_kind="branch"
+  ref_val="$branch"
+else
+  die "Cargo.toml 里没找到 erika 的 tag 或 branch"
+fi
+say "erika $ref_kind: $ref_val"
 
-# wgpu-hal 的补丁必须和 erika 同一 tag，否则 HAL 与引擎可能来自不同 commit。
-patch_tag=$(awk '/^\[patch\.crates-io\]/ { seen = 1 } seen && /^wgpu-hal/ { print; exit }' \
-  "$root/Cargo.toml" | sed -n 's/.*tag = "\([^"]*\)".*/\1/p')
-if [ -z "$patch_tag" ]; then
-  die "Cargo.toml 的 [patch.crates-io] 里没有 wgpu-hal = { git = …, tag = … }；
+# wgpu-hal 的补丁必须和 erika 同一来源（同 tag 或同 branch），否则 HAL 与引擎可能来自不同 commit。
+patch_line=$(awk '/^\[patch\.crates-io\]/ { seen = 1 } seen && /^wgpu-hal/ { print; exit }' "$root/Cargo.toml")
+patch_ref=$(printf '%s\n' "$patch_line" | sed -n "s/.*${ref_kind}[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p")
+if [ -z "$patch_ref" ]; then
+  die "Cargo.toml 的 [patch.crates-io] 里没有 wgpu-hal = { git = …, $ref_kind = … }；
        Linux 的 Vulkan 直接导入需要它（见 liberika docs/linux.zh.md）"
 fi
-[ "$patch_tag" = "$tag" ] || die "wgpu-hal 的 tag（$patch_tag）必须和 erika 的 tag（$tag）一致"
-say "wgpu-hal patch: $patch_tag（同一 tag，OK）"
+[ "$patch_ref" = "$ref_val" ] || die "wgpu-hal 的 $ref_kind（$patch_ref）必须和 erika 的 $ref_kind（$ref_val）一致"
+say "wgpu-hal patch: $ref_kind=$patch_ref（一致，OK）"
+tag="$ref_val"
 
 # ── 1. 找到 cargo 给 erika 拉的 git checkout ────────────────────────────────
 # 不用 `cargo metadata`：它会把所有平台的依赖都下载/解析一遍（CI 里多一层失败面）。
@@ -91,11 +104,11 @@ find_checkout() {
   [ -n "$best" ] && printf '%s\n' "$best"
 }
 
-checkout=$(find_checkout)
+checkout=$(find_checkout || true)
 if [ -z "$checkout" ]; then
   say "还没拉过 erika，先 cargo fetch 一次"
   cargo fetch --manifest-path "$root/Cargo.toml" || die "cargo fetch 失败（网络或镜像问题）"
-  checkout=$(find_checkout)
+  checkout=$(find_checkout || true)
 fi
 [ -n "$checkout" ] || die "在 $cargo_home/git/checkouts/liberika-*/ 下找不到 erika $tag 的 checkout"
 say "checkout: $checkout"

@@ -177,6 +177,11 @@ impl NativeComponent for ErikaView {
                 match ViewSource::resolve(id) {
                     Some(source) => {
                         self.warned = false;
+                        log::info!(
+                            "erika.video: Linux ErikaView bound source={id} (widget={}x{})",
+                            self.surface.width(),
+                            self.surface.height()
+                        );
                         self.frames.bind(source);
                     }
                     None => {
