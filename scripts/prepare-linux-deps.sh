@@ -157,13 +157,15 @@ mkdir -p "$root/.cargo"
 printf '%s\n' "$want_cfg" >"$cfg"
 
 # ── 3. 幂等判据：tag + libass 补丁集 hash + pipewire 补丁 hash ────────────────
-pipewire_patch="$root/patches/liberika-linux-pipewire-pulse.patch"
-pipewire_hash="none"
-if [ -f "$pipewire_patch" ]; then
-  pipewire_hash=$(sha256sum "$pipewire_patch" | cut -d' ' -f1)
+erika_patches_hash="none"
+shopt -s nullglob
+erika_patches=("$root"/patches/liberika-*.patch)
+shopt -u nullglob
+if [ "${#erika_patches[@]}" -gt 0 ]; then
+  erika_patches_hash=$(cat "${erika_patches[@]}" | sha256sum | cut -d' ' -f1)
 fi
 patch_hash=$(cat "$checkout"/third_party/patches/libass-*/*.patch | sha256sum | cut -d' ' -f1)
-want="$tag $patch_hash $pipewire_hash"
+want="$tag $patch_hash $erika_patches_hash"
 vendor_erika_ok=1
 if [ "$erika_uses_vendor" -eq 1 ] && [ ! -f "$vendor/liberika/crates/erika/Cargo.toml" ]; then
   vendor_erika_ok=0
@@ -185,10 +187,10 @@ if [ "$erika_uses_vendor" -eq 1 ]; then
   # 放宽 wasm-bindgen = "=0.2.130" 以兼容 NSH 0.10/0.11 (`nsh-gpu` 锁定 `=0.2.129`)
   sed -i 's/wasm-bindgen = "=0.2.130"/wasm-bindgen = "0.2.129"/' \
     "$vendor/liberika.new/crates/erika/Cargo.toml"
-  if [ -f "$pipewire_patch" ]; then
-    say "应用 PipeWire/PulseAudio 补丁"
-    patch --directory="$vendor/liberika.new" --strip=1 --forward --input="$pipewire_patch"
-  fi
+  for p in "${erika_patches[@]}"; do
+    say "应用 liberika 补丁：$(basename "$p")"
+    patch --directory="$vendor/liberika.new" --strip=1 --forward --input="$p"
+  done
   rm -rf "$vendor/liberika"
   mv "$vendor/liberika.new" "$vendor/liberika"
 fi

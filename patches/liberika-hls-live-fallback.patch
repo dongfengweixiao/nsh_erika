@@ -1,0 +1,209 @@
+--- a/crates/erika/src/ffmpeg.rs
++++ b/crates/erika/src/ffmpeg.rs
+@@ -295,7 +295,15 @@
+     }
+ 
+     pub fn open_uri(uri: &str) -> Result<Self> {
+-        let mut context = open_format_context(uri)?;
++        Self::open_uri_with_options(uri, &[], false)
++    }
++
++    pub fn open_uri_with_options(
++        uri: &str,
++        http_headers: &[(String, String)],
++        force_hls: bool,
++    ) -> Result<Self> {
++        let mut context = open_format_context_with_options(uri, http_headers, force_hls)?;
+         find_stream_info(&mut context)?;
+         let timeline_origin_micros = format_timeline_origin_micros(context.as_ptr());
+         trace_timeline_origin(timeline_origin_micros);
+@@ -4861,21 +4869,79 @@
+     unsafe { (&mut *(opaque.cast::<CustomAvio>())).seek(offset, whence) }
+ }
+ 
+-fn open_format_context(uri: &str) -> Result<FormatContext> {
++fn open_format_context_with_options(
++    uri: &str,
++    http_headers: &[(String, String)],
++    force_hls: bool,
++) -> Result<FormatContext> {
+     install_ffmpeg_log_capture();
+     let input = CString::new(uri).map_err(|_| FfmpegError::InteriorNul)?;
+     let mut format_context = ptr::null_mut();
+-    check(
++    let mut options: *mut sys::AVDictionary = ptr::null_mut();
++
++    let set_opt = |opts: &mut *mut sys::AVDictionary, key: &str, val: &str| {
++        if let (Ok(k), Ok(v)) = (CString::new(key), CString::new(val)) {
++            unsafe {
++                let _ = sys::av_dict_set(opts, k.as_ptr(), v.as_ptr(), 0);
++            }
++        }
++    };
++
++    let lower = uri.trim().to_ascii_lowercase();
++    if lower.starts_with("http://") || lower.starts_with("https://") {
++        set_opt(&mut options, "allowed_extensions", "ALL");
++        set_opt(&mut options, "allowed_segment_extensions", "ALL");
++        set_opt(&mut options, "reconnect", "1");
++        set_opt(&mut options, "reconnect_streamed", "1");
++        set_opt(&mut options, "reconnect_delay_max", "5");
++        set_opt(&mut options, "rw_timeout", "10000000");
++
++        let mut header_block = String::new();
++        for (name, value) in http_headers {
++            let clean_name = name.trim().replace(['\r', '\n'], "");
++            let clean_value = value.trim().replace(['\r', '\n'], "");
++            if clean_name.is_empty() {
++                continue;
++            }
++            if clean_name.eq_ignore_ascii_case("user-agent") {
++                set_opt(&mut options, "user_agent", &clean_value);
++            } else {
++                header_block.push_str(&clean_name);
++                header_block.push_str(": ");
++                header_block.push_str(&clean_value);
++                header_block.push_str("\r\n");
++            }
++        }
++        if !header_block.is_empty() {
++            set_opt(&mut options, "headers", &header_block);
++        }
++    }
++
++    let input_format = if force_hls {
++        unsafe { sys::av_find_input_format(c"hls".as_ptr()) }
++    } else {
++        ptr::null()
++    };
++
++    let open_res = check(
+         unsafe {
+             sys::avformat_open_input(
+                 &mut format_context,
+                 input.as_ptr(),
+-                ptr::null_mut(),
+-                ptr::null_mut(),
++                input_format,
++                &mut options,
+             )
+         },
+-        "avformat_open_input",
+-    )?;
++        if force_hls {
++            "avformat_open_input(hls)"
++        } else {
++            "avformat_open_input"
++        },
++    );
++    unsafe {
++        sys::av_dict_free(&mut options);
++    }
++    open_res?;
+     FormatContext::new(format_context)
+ }
+ 
+--- a/crates/erika/src/playback.rs
++++ b/crates/erika/src/playback.rs
+@@ -1011,6 +1011,84 @@
+     }
+ }
+ 
++fn should_use_native_ffmpeg_uri(uri: &str, source_hint: MediaSourceHint) -> bool {
++    if source_hint == MediaSourceHint::LocalFile {
++        return false;
++    }
++    let lower = uri.trim().to_ascii_lowercase();
++    if lower.starts_with("rtsp://")
++        || lower.starts_with("rtmp://")
++        || lower.starts_with("rtmps://")
++        || lower.starts_with("rtp://")
++        || lower.starts_with("udp://")
++        || lower.starts_with("mms://")
++        || lower.starts_with("mmsh://")
++    {
++        return true;
++    }
++    if lower.starts_with("http://") || lower.starts_with("https://") {
++        let path = lower.split(['?', '#']).next().unwrap_or(&lower);
++        if path.ends_with(".m3u8") || path.ends_with(".m3u") {
++            return true;
++        }
++    }
++    false
++}
++
++fn open_native_ffmpeg_uri(
++    uri: &str,
++    http_headers: &[(String, String)],
++) -> std::result::Result<Demuxer, FfmpegError> {
++    let lower = uri.trim().to_ascii_lowercase();
++    let is_http = lower.starts_with("http://") || lower.starts_with("https://");
++    match Demuxer::open_uri_with_options(uri, http_headers, false) {
++        Ok(demuxer) => Ok(demuxer),
++        Err(first_err) if is_http => {
++            // IPTV HLS playlists often omit `.m3u8` and serve generic MIME types,
++            // causing FFmpeg's `hls_probe` to reject auto-detection. Retry with
++            // explicit `hls` input format and `allowed_extensions=ALL`.
++            Demuxer::open_uri_with_options(uri, http_headers, true).map_err(|_| first_err)
++        }
++        Err(err) => Err(err),
++    }
++}
++
++fn open_playback_demuxer(
++    request: &MediaRequest,
++    cancellation: Option<crate::source::ColdOpenCancellation>,
++) -> Result<Demuxer> {
++    if should_use_native_ffmpeg_uri(&request.uri, request.source_hint) {
++        return Ok(open_native_ffmpeg_uri(&request.uri, &request.http_headers)?);
++    }
++
++    let mut source = source_from_uri_with_options(
++        &request.uri,
++        request.source_hint,
++        request.http_headers.clone(),
++        request.http_read_ahead_bytes,
++        request.http_back_buffer_bytes,
++    )?;
++    source.set_cold_open_cancellation(cancellation);
++    match Demuxer::open_source(source) {
++        Ok(demuxer) => Ok(demuxer),
++        Err(first_err) => {
++            let lower = request.uri.trim().to_ascii_lowercase();
++            let is_http = lower.starts_with("http://") || lower.starts_with("https://");
++            let is_cancelled = matches!(first_err, FfmpegError::SourceCancelled);
++            let is_http_client_err = matches!(
++                &first_err,
++                FfmpegError::Source(msg) if msg.contains("HTTP status client error")
++            );
++            if is_http && !is_cancelled && !is_http_client_err {
++                Ok(open_native_ffmpeg_uri(&request.uri, &request.http_headers)
++                    .map_err(|_| first_err)?)
++            } else {
++                Err(first_err.into())
++            }
++        }
++    }
++}
++
+ impl PlaybackSession {
+     pub fn open(request: &MediaRequest, config: PlaybackSessionConfig) -> Result<Self> {
+         Self::open_with_decoder_resources(request, config, PlaybackDecoderResources::default())
+@@ -1031,15 +1109,7 @@
+         cancellation: Option<crate::source::ColdOpenCancellation>,
+     ) -> Result<Self> {
+         let queue_limits = PlaybackQueueLimits::for_request(request);
+-        let mut source = source_from_uri_with_options(
+-            &request.uri,
+-            request.source_hint,
+-            request.http_headers.clone(),
+-            request.http_read_ahead_bytes,
+-            request.http_back_buffer_bytes,
+-        )?;
+-        source.set_cold_open_cancellation(cancellation);
+-        let mut demuxer = Demuxer::open_source(source)?;
++        let mut demuxer = open_playback_demuxer(request, cancellation)?;
+         let mut probe = demuxer.probe().clone();
+         let subtitle_fonts = probe.subtitle_fonts.clone();
+         let codec_parameters = probe
