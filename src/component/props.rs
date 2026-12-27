@@ -11,7 +11,7 @@ use crate::core::schedule::FrameRate;
 /// TS 侧是 `"auto" | 30 | 60`，字符串和数字都接受。
 impl JsValue for FrameRate {
     fn ts_type(_types: &mut TsTypes) -> String {
-        "\"auto\" | 30 |  60".into()
+        "\"auto\" | 30 | 60".into()
     }
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {

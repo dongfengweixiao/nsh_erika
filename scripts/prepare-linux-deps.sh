@@ -49,10 +49,20 @@ die() {
   exit 1
 }
 
-# ── 0. 依赖坐标的唯一事实来源：Cargo.toml 里的 erika tag 或 branch ────────────
+# ── 0. 依赖坐标的唯一事实来源：Cargo.toml 里的 erika 或 [patch.crates-io] wgpu-hal ──
 erika_block=$(awk '/^erika[[:space:]]*=/ { cap = 1 } cap { print; if (/}/) exit }' "$root/Cargo.toml")
+erika_uses_vendor=0
+if printf '%s\n' "$erika_block" | grep -q '\.vendor/liberika'; then
+  erika_uses_vendor=1
+fi
+patch_line=$(awk '/^\[patch\.crates-io\]/ { seen = 1 } seen && /^wgpu-hal/ { print; exit }' "$root/Cargo.toml")
+
 tag=$(printf '%s\n' "$erika_block" | sed -n 's/.*tag[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
 branch=$(printf '%s\n' "$erika_block" | sed -n 's/.*branch[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+if [ -z "$tag" ] && [ -z "$branch" ]; then
+  tag=$(printf '%s\n' "$patch_line" | sed -n 's/.*tag[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+  branch=$(printf '%s\n' "$patch_line" | sed -n 's/.*branch[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+fi
 ref_kind=""
 ref_val=""
 if [ -n "$tag" ]; then
@@ -62,12 +72,10 @@ elif [ -n "$branch" ]; then
   ref_kind="branch"
   ref_val="$branch"
 else
-  die "Cargo.toml 里没找到 erika 的 tag 或 branch"
+  die "Cargo.toml 里没找到 erika 或 wgpu-hal 的 tag/branch"
 fi
-say "erika $ref_kind: $ref_val"
+say "erika $ref_kind: $ref_val (vendor_erika=$erika_uses_vendor)"
 
-# wgpu-hal 的补丁必须和 erika 同一来源（同 tag 或同 branch），否则 HAL 与引擎可能来自不同 commit。
-patch_line=$(awk '/^\[patch\.crates-io\]/ { seen = 1 } seen && /^wgpu-hal/ { print; exit }' "$root/Cargo.toml")
 patch_ref=$(printf '%s\n' "$patch_line" | sed -n "s/.*${ref_kind}[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p")
 if [ -z "$patch_ref" ]; then
   die "Cargo.toml 的 [patch.crates-io] 里没有 wgpu-hal = { git = …, $ref_kind = … }；
@@ -82,20 +90,34 @@ tag="$ref_val"
 # 改成读 Cargo.lock 里的 commit，再去 cargo 的 checkouts 目录里对号；对不上就退回
 # "workspace 版本号等于 tag" 的兜底匹配（多版本并存时取最新的那个）。
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
-rev=$(awk '/^name = "erika"$/ { seen = 1 } seen && /^source = "git\+/ { sub(/.*#/, ""); gsub(/"/, ""); print; exit }' \
-  "$root/Cargo.lock")
+rev=""
+if [ "$ref_kind" = "branch" ]; then
+  rev=$(awk '/^name = "erika"$/ { seen = 1 } seen && /^source = "git\+/ { sub(/.*#/, ""); gsub(/"/, ""); print; exit }' \
+    "$root/Cargo.lock")
+  if [ -z "$rev" ]; then
+    rev=$(awk '/^name = "wgpu-hal"$/ { seen = 1 } seen && /^source = "git\+https:\/\/github\.com\/AimesSoft\/liberika/ { sub(/.*#/, ""); gsub(/"/, ""); print; exit }' \
+      "$root/Cargo.lock")
+  fi
+fi
 rev_short=${rev:0:7}
 version=${tag#v}
-say "erika rev: ${rev:-未知}"
+say "erika rev: ${rev:-按 $ref_kind=$ref_val 匹配}"
 
 find_checkout() {
   local dir best=""
   shopt -s nullglob
-  for dir in "$cargo_home"/git/checkouts/liberika-*/*; do
+  for dir in "$vendor/liberika-src" "$cargo_home"/git/checkouts/liberika-*/*; do
     [ -f "$dir/scripts/build_linux_libass.sh" ] || continue
     if [ -n "$rev_short" ] && [ "$(basename "$dir")" = "$rev_short" ]; then
       printf '%s\n' "$dir"
       return 0
+    fi
+    if [ "$ref_kind" = "tag" ]; then
+      if [ "$(git -C "$dir" describe --tags --exact-match 2>/dev/null || true)" = "$ref_val" ]; then
+        printf '%s\n' "$dir"
+        return 0
+      fi
+      continue
     fi
     if grep -qxF "version = \"$version\"" "$dir/Cargo.toml"; then
       if [ -z "$best" ] || [ "$dir" -nt "$best" ]; then best=$dir; fi
@@ -106,36 +128,47 @@ find_checkout() {
 
 checkout=$(find_checkout || true)
 if [ -z "$checkout" ]; then
-  say "还没拉过 erika，先 cargo fetch 一次"
-  cargo fetch --manifest-path "$root/Cargo.toml" || die "cargo fetch 失败（网络或镜像问题）"
-  checkout=$(find_checkout || true)
+  if [ "$erika_uses_vendor" -eq 1 ]; then
+    say "还没拉过 liberika，临时浅克隆 AimesSoft/liberika ($ref_val) 到 .vendor/liberika-src"
+    mkdir -p "$vendor"
+    rm -rf "$vendor/liberika-src"
+    git clone --depth 1 --branch "$ref_val" https://github.com/AimesSoft/liberika "$vendor/liberika-src"
+    checkout="$vendor/liberika-src"
+  else
+    say "还没拉过 erika，先 cargo fetch 一次"
+    cargo fetch --manifest-path "$root/Cargo.toml" || die "cargo fetch 失败（网络或镜像问题）"
+    checkout=$(find_checkout || true)
+  fi
 fi
 [ -n "$checkout" ] || die "在 $cargo_home/git/checkouts/liberika-*/ 下找不到 erika $tag 的 checkout"
 say "checkout: $checkout"
 
 # ── 2. .cargo/config.toml（不进 git）─────────────────────────────────────
-want_cfg='# 由 scripts/prepare-linux-deps.sh 生成：本机构建前置，不进 git。
+want_cfg="# 由 scripts/prepare-linux-deps.sh 生成：本机构建前置，不进 git。
 #
-# `paths` 只服务 `nsh run`（它生成的 workspace 根不认应用 manifest 里的 [patch]）；
-# `cargo` / `cargo run` / 外部消费者走 Cargo.toml 的 `[patch.crates-io]`。
-paths = [".vendor/wgpu-hal"]
+# 使用 [patch.crates-io] 按 semver 精确替换 wgpu-hal 29.x（不干扰 NSH 0.11+ 的 wgpu-hal 30.x）。
+[patch.crates-io]
+wgpu-hal = { path = \"$vendor/wgpu-hal\" }
 
 [env]
-ERIKA_LIBASS_DIR = { value = ".vendor/libass", relative = true }'
-if [ ! -f "$cfg" ]; then
-  say "写 .cargo/config.toml"
-  mkdir -p "$root/.cargo"
-  printf '%s\n' "$want_cfg" >"$cfg"
-elif ! grep -qF 'ERIKA_LIBASS_DIR' "$cfg"; then
-  echo "错误：$cfg 已存在但没有设 ERIKA_LIBASS_DIR，为免覆盖你的配置，请手工补上：" >&2
-  printf '%s\n\n' "$want_cfg" >&2
-  exit 1
-fi
+ERIKA_LIBASS_DIR = { value = \"$vendor/libass\" }"
+say "写 .cargo/config.toml"
+mkdir -p "$root/.cargo"
+printf '%s\n' "$want_cfg" >"$cfg"
 
-# ── 3. 幂等判据：tag + libass 补丁集 hash ────────────────────────────────────
+# ── 3. 幂等判据：tag + libass 补丁集 hash + pipewire 补丁 hash ────────────────
+pipewire_patch="$root/patches/liberika-linux-pipewire-pulse.patch"
+pipewire_hash="none"
+if [ -f "$pipewire_patch" ]; then
+  pipewire_hash=$(sha256sum "$pipewire_patch" | cut -d' ' -f1)
+fi
 patch_hash=$(cat "$checkout"/third_party/patches/libass-*/*.patch | sha256sum | cut -d' ' -f1)
-want="$tag $patch_hash"
-if [ "$force" -eq 0 ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ] &&
+want="$tag $patch_hash $pipewire_hash"
+vendor_erika_ok=1
+if [ "$erika_uses_vendor" -eq 1 ] && [ ! -f "$vendor/liberika/crates/erika/Cargo.toml" ]; then
+  vendor_erika_ok=0
+fi
+if [ "$force" -eq 0 ] && [ "$vendor_erika_ok" -eq 1 ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ] &&
   [ -f "$vendor/libass/lib/libass.a" ] && [ -f "$vendor/wgpu-hal/Cargo.toml" ]; then
   say "已是最新（$want），跳过；要重建加 --force"
   exit 0
@@ -143,10 +176,29 @@ fi
 
 mkdir -p "$vendor"
 
-# ── 4. .vendor/wgpu-hal（只给 `nsh run`，见文件头）────────────────────────
+# ── 3.5 .vendor/liberika（兼容 NSH wasm-bindgen = 0.2.129 + PipeWire 音频补丁）──
+if [ "$erika_uses_vendor" -eq 1 ]; then
+  say "准备补丁版 liberika → .vendor/liberika"
+  rm -rf "$vendor/liberika.new"
+  cp -a "$checkout" "$vendor/liberika.new"
+  rm -rf "$vendor/liberika.new/.git"
+  # 放宽 wasm-bindgen = "=0.2.130" 以兼容 NSH 0.10/0.11 (`nsh-gpu` 锁定 `=0.2.129`)
+  sed -i 's/wasm-bindgen = "=0.2.130"/wasm-bindgen = "0.2.129"/' \
+    "$vendor/liberika.new/crates/erika/Cargo.toml"
+  if [ -f "$pipewire_patch" ]; then
+    say "应用 PipeWire/PulseAudio 补丁"
+    patch --directory="$vendor/liberika.new" --strip=1 --forward --input="$pipewire_patch"
+  fi
+  rm -rf "$vendor/liberika"
+  mv "$vendor/liberika.new" "$vendor/liberika"
+fi
+
+# ── 4. .vendor/wgpu-hal（供 [patch.crates-io] 精确替换 29.x）─────────────────
 say "拷贝补丁版 wgpu-hal → .vendor/wgpu-hal"
 rm -rf "$vendor/wgpu-hal.new"
 cp -a "$checkout/third_party/wgpu-hal" "$vendor/wgpu-hal.new"
+# 对齐 crates.io 的 29.0.4 补丁号，避免 lockfile 已锁定 29.0.4 时 `[patch.crates-io]` 跳过 29.0.3。
+sed -i 's/^version = "29\.0\.3"$/version = "29.0.4"/' "$vendor/wgpu-hal.new/Cargo.toml"
 rm -rf "$vendor/wgpu-hal"
 mv "$vendor/wgpu-hal.new" "$vendor/wgpu-hal"
 

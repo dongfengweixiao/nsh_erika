@@ -8,6 +8,9 @@
 //! 而 `Prop<Option<T>>` 只认 `Option<T>` 本身。所以"没有媒体"用**空 uri** 表示
 //! （[`MediaSource::is_empty`]），`Default` 就是那个空值。
 
+use std::collections::BTreeMap;
+use std::time::Duration;
+
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 
 use crate::MediaRequest;
@@ -78,12 +81,35 @@ impl From<String> for MediaSource {
 
 impl JsValue for MediaSource {
     fn ts_type(_: &mut TsTypes) -> String {
-        // JS 侧只能给一个 uri；头 / 起始位置属于 Rust API（和上游一样不给 JS）。
-        "string".into()
+        "string | { uri: string; headers?: Record<string, string>; startPositionMs?: number }".into()
     }
+
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
-        String::from_js(value).map(Self::new)
+        if let Some(uri) = value.as_string() {
+            return Ok(Self::new(uri));
+        }
+
+        let uri_field = value.field("uri")?;
+        let uri = String::from_js(uri_field.get())?;
+        let mut request = MediaRequest::new(uri);
+
+        let headers_field = value.field("headers")?;
+        if !headers_field.get().is_nullish() {
+            let headers = BTreeMap::<String, String>::from_js(headers_field.get())?;
+            request = request.with_http_headers(headers.into_iter().collect());
+        }
+
+        let start_field = value.field("startPositionMs")?;
+        if !start_field.get().is_nullish() {
+            let ms = f64::from_js(start_field.get())?;
+            if ms.is_finite() && ms > 0.0 {
+                request = request.with_start_position(Some(Duration::from_millis(ms as u64)));
+            }
+        }
+
+        Ok(Self(request))
     }
+
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
         self.0.uri.to_js(host)
     }
@@ -106,5 +132,37 @@ mod tests {
         let source = MediaSource::from(request.clone());
         assert_eq!(source.request(), &request, "头 / 起始位置不能被丢掉");
         assert_eq!(source.into_request(), request);
+    }
+
+    #[test]
+    fn from_json_accepts_string_and_object_with_headers() {
+        let plain: MediaSource =
+            nsh_core::element::from_json(&serde_json::json!("https://example.com/a.mkv"))
+                .expect("plain string MediaSource");
+        assert_eq!(plain.uri(), "https://example.com/a.mkv");
+        assert!(plain.request().http_headers.is_empty());
+        assert_eq!(plain.request().start_position, None);
+
+        let rich: MediaSource = nsh_core::element::from_json(&serde_json::json!({
+            "uri": "https://nas.local/v/api/v1/media/range/abc",
+            "headers": {
+                "Authorization": "tok-123",
+                "Cookie": "Trim-MC-token=tok-123"
+            },
+            "startPositionMs": 42500
+        }))
+        .expect("object MediaSource");
+        assert_eq!(rich.uri(), "https://nas.local/v/api/v1/media/range/abc");
+        assert_eq!(
+            rich.request().http_headers,
+            vec![
+                ("Authorization".to_string(), "tok-123".to_string()),
+                ("Cookie".to_string(), "Trim-MC-token=tok-123".to_string()),
+            ]
+        );
+        assert_eq!(
+            rich.request().start_position,
+            Some(Duration::from_millis(42_500))
+        );
     }
 }

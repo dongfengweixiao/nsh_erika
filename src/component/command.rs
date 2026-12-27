@@ -101,6 +101,12 @@ pub enum VideoCommand {
     SelectAudio(Option<i64>),
     /// 选字幕轨（`None` = 关字幕）。同上，需要已有媒体。
     SelectSubtitle(Option<i64>),
+    /// 挂载一条外挂字幕（本地路径或 HTTP URL），加载成功后自动选中该字幕轨。
+    AddExternalSubtitle(String),
+    /// 移除一条可摘除的外挂字幕轨。
+    RemoveExternalSubtitle(i64),
+    /// 调整字幕延迟（微秒，正数表示字幕晚出，负数表示早出）。
+    SetSubtitleDelayMicros(i64),
     /// 弹幕总开关。
     SetDanmakuEnabled(bool),
     /// 追加一条弹幕轨（`uri` 可以是本地文件或 URL，解析在引擎线程上做）。
@@ -154,6 +160,29 @@ pub(crate) fn dispatch(player: &ErikaPlayer, command: VideoCommand) {
                 return;
             }
             player.tracks().select_subtitle(track)
+        }
+        VideoCommand::AddExternalSubtitle(uri) => {
+            if !player.has_media() || uri.trim().is_empty() {
+                log::debug!("erika.video: 忽略 AddExternalSubtitle（无媒体或空 URI）");
+                return;
+            }
+            // add_external_subtitle 会同步等待文件/网络加载，放到后台线程避免阻塞 UI 线程。
+            let p = player.clone();
+            std::thread::spawn(move || match p.tracks().add_external_subtitle(uri) {
+                Ok(track) => p.tracks().select_subtitle(Some(track.id)),
+                Err(error) => log::warn!("erika.video: 挂载外挂字幕失败: {error}"),
+            });
+        }
+        VideoCommand::RemoveExternalSubtitle(track_id) => {
+            if !player.has_media() {
+                return;
+            }
+            if let Err(error) = player.tracks().remove_subtitle(track_id) {
+                log::warn!("erika.video: 移除外挂字幕 #{track_id} 失败: {error}");
+            }
+        }
+        VideoCommand::SetSubtitleDelayMicros(delay_micros) => {
+            player.subtitle().set_delay(delay_micros);
         }
         VideoCommand::SetDanmakuEnabled(enabled) => player.danmaku().set_enabled(enabled),
         VideoCommand::AddDanmakuTrack { uri, name } => {
