@@ -107,6 +107,15 @@ pub enum VideoCommand {
     RemoveExternalSubtitle(i64),
     /// 调整字幕延迟（微秒，正数表示字幕晚出，负数表示早出）。
     SetSubtitleDelayMicros(i64),
+    /// 调整字幕外观（字号与竖直位置百分比 `0.0=底部..=100.0=顶部`；`reset=true` 恢复默认）。
+    SetSubtitleAppearance {
+        /// 基准字号（`16.0..=120.0`，默认 48.0）。
+        font_size: f64,
+        /// 竖直位置百分比（`0.0` = 底部，`100.0` = 顶部）。
+        position_pct: f64,
+        /// 为 `true` 时重置外观和版面为默认（并取消强制覆盖脚本样式）。
+        reset: bool,
+    },
     /// 弹幕总开关。
     SetDanmakuEnabled(bool),
     /// 追加一条弹幕轨（`uri` 可以是本地文件或 URL，解析在引擎线程上做）。
@@ -183,6 +192,40 @@ pub(crate) fn dispatch(player: &ErikaPlayer, command: VideoCommand) {
         }
         VideoCommand::SetSubtitleDelayMicros(delay_micros) => {
             player.subtitle().set_delay(delay_micros);
+        }
+        VideoCommand::SetSubtitleAppearance {
+            font_size,
+            position_pct,
+            reset,
+        } => {
+            use crate::subtitle::{
+                SubtitleOverrides, SubtitlePlacement, SubtitleTextStyle,
+            };
+            if reset {
+                player.subtitle().set_style(SubtitleTextStyle::default());
+                player.subtitle().set_placement(SubtitlePlacement::default());
+            } else {
+                let mut style = player.subtitle().state().style;
+                style.font_size = font_size.clamp(16.0, 120.0);
+                style.overrides = SubtitleOverrides {
+                    font_size: true,
+                    alignment: true,
+                    margins: true,
+                    ..style.overrides
+                };
+                let pct = position_pct.clamp(0.0, 100.0);
+                let mut placement = player.subtitle().state().placement;
+                if pct <= 50.0 {
+                    placement.alignment = 2;
+                    placement.margin_vertical = (24.0 + (pct / 50.0) * 320.0).round() as i32;
+                } else {
+                    placement.alignment = 8;
+                    placement.margin_vertical =
+                        (24.0 + ((100.0 - pct) / 50.0) * 320.0).round() as i32;
+                }
+                player.subtitle().set_style(style);
+                player.subtitle().set_placement(placement);
+            }
         }
         VideoCommand::SetDanmakuEnabled(enabled) => player.danmaku().set_enabled(enabled),
         VideoCommand::AddDanmakuTrack { uri, name } => {

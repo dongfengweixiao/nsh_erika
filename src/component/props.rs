@@ -123,10 +123,14 @@ impl ErikaVideoProps {
         // 空串 = 没有媒体：不打开；从有到空也不动作（保持当前媒体）。
         effect({
             let p = player.clone();
+            let playing_prop = self.playing.clone();
             move || {
                 let source = self.src.get();
                 if !source.is_empty() {
                     p.open(source.into_request());
+                    if playing_prop.get_untracked() == Some(true) {
+                        p.set_playing(true);
+                    }
                 }
             }
         });
